@@ -66,7 +66,6 @@ type attemptTracker struct {
 	wake        chan struct{}
 	queue       workqueue.TypedInterface[lookup]
 	errors      map[lookup]string
-	started     time.Time
 }
 
 func clusterKind(k schema.GroupVersionKind) bool {
@@ -84,7 +83,7 @@ func (t *Tracker) Begin(ctx context.Context, id string, names []string) (*Execut
 	l := New(id)
 	o := &Observer{ctx: ctx, cancel: cancel, ledgers: map[string]*Ledger{id: l}, unavailable: map[string]string{}, baselineGaps: map[schema.GroupVersionKind]string{}}
 	o.first = &ExecutionInventory{o, l}
-	a := &attemptTracker{Tracker: t, o: o, wake: make(chan struct{}, 1), targets: map[lookup]types.UID{}, collections: map[string]bool{}, facts: map[types.UID]Object{}, placements: map[types.UID][]placement{}, errors: map[lookup]string{}, queue: workqueue.NewTyped[lookup](), started: time.Now().UTC().Truncate(time.Second)}
+	a := &attemptTracker{Tracker: t, o: o, wake: make(chan struct{}, 1), targets: map[lookup]types.UID{}, collections: map[string]bool{}, facts: map[types.UID]Object{}, placements: map[types.UID][]placement{}, errors: map[lookup]string{}, queue: workqueue.NewTyped[lookup]()}
 	o.tracker = a
 	for _, ns := range names {
 		if ns == "" {
@@ -113,9 +112,9 @@ func (t *Tracker) Begin(ctx context.Context, id string, names []string) (*Execut
 			case <-ctx.Done():
 				return
 			case <-a.wake:
-				a.refresh(ctx)
+				a.refresh(ctx, false)
 			case <-ticker.C:
-				a.refresh(ctx)
+				a.refresh(ctx, false)
 			}
 		}
 	})
@@ -338,14 +337,35 @@ func (a *attemptTracker) read(ctx context.Context, k lookup, baseline bool) {
 	if entry, ok := l.objects[obj.UID]; ok && entry.ResourceVersion == obj.ResourceVersion && old == obj.UID {
 		return
 	}
-	a.targets[k] = obj.UID
-	if err := o.record(watch.Modified, obj, baseline || (!obj.CreationTimestamp.IsZero() && obj.CreationTimestamp.Time.Before(a.started))); err != nil {
+	if err := o.record(watch.Modified, obj, baseline); err != nil {
 		a.errors[k] = err.Error()
+		return
 	}
+	a.targets[k] = obj.UID
 }
-func (a *attemptTracker) refresh(ctx context.Context) Snapshot {
+func (a *attemptTracker) refresh(ctx context.Context, confirm bool) Snapshot {
 	a.serial.Lock()
 	defer a.serial.Unlock()
+	if confirm {
+		for _, c := range a.o.collections {
+			a.o.mu.Lock()
+			rev := a.revision
+			a.o.mu.Unlock()
+			items, _, err := c.list(ctx)
+			if err != nil {
+				a.errors[lookup{kind: c.Kind, name: c.scopeName}] = c.description() + ": " + err.Error()
+				continue
+			}
+			delete(a.errors, lookup{kind: c.Kind, name: c.scopeName})
+			a.o.mu.Lock()
+			for uid, obj := range items {
+				if entry, seen := a.o.first.ledger.objects[uid]; !seen || (rev == a.revision && !entry.Deleted && entry.ResourceVersion != obj.ResourceVersion) {
+					_ = a.o.record(watch.Modified, obj, false)
+				}
+			}
+			a.o.mu.Unlock()
+		}
+	}
 	for k := range a.targets {
 		a.queue.Add(k)
 	}
