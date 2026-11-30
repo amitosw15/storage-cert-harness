@@ -108,6 +108,10 @@ func fixtureObject(r schema.GroupVersionKind, suffix string) apiObject {
 	case "StorageProfile":
 		namespace = ""
 		obj.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "storage.k8s.io/v1", Kind: "StorageClass", Name: name("StorageClass"), UID: uid("StorageClass")}})
+	case "VolumeSnapshot":
+		obj = &snapshotv1.VolumeSnapshot{}
+	case "PersistentVolumeClaim":
+		obj = &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{VolumeName: name("PersistentVolume")}}
 	case "PersistentVolume":
 		namespace = ""
 		obj = &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{ClaimRef: ptr.To(ref("PersistentVolumeClaim"))}}

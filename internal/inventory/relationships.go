@@ -47,8 +47,10 @@ type relationship struct {
 
 type Object struct {
 	metav1.PartialObjectMetadata
-	ExecutionID   string
-	relationships []relationship
+	ExecutionID          string
+	boundVolume          string
+	node, driver, handle string
+	relationships        []relationship
 }
 
 type apiObject interface {
@@ -76,6 +78,14 @@ func ruleFor[T apiObject](allocate func() T, extract func(*Object, T)) relations
 }
 
 var relationshipRules = map[schema.GroupVersionKind]relationshipRule{
+	snapshotKind: ruleFor(func() *snapshotv1.VolumeSnapshot { return new(snapshotv1.VolumeSnapshot) }, func(obj *Object, s *snapshotv1.VolumeSnapshot) {
+		if s.Status != nil && s.Status.BoundVolumeSnapshotContentName != nil {
+			obj.boundVolume = *s.Status.BoundVolumeSnapshotContentName
+		}
+	}),
+	claimKind: ruleFor(func() *corev1.PersistentVolumeClaim { return new(corev1.PersistentVolumeClaim) }, func(obj *Object, claim *corev1.PersistentVolumeClaim) {
+		obj.boundVolume = claim.Spec.VolumeName
+	}),
 	podKind:        ruleFor(func() *corev1.Pod { return new(corev1.Pod) }, addPodRelationships),
 	volumeKind:     ruleFor(func() *corev1.PersistentVolume { return new(corev1.PersistentVolume) }, addVolumeRelationships),
 	attachmentKind: ruleFor(func() *storagev1.VolumeAttachment { return new(storagev1.VolumeAttachment) }, addAttachmentRelationships),
@@ -152,6 +162,7 @@ func fromTyped(kind schema.GroupVersionKind, source runtime.Object) (Object, err
 }
 
 func addPodRelationships(obj *Object, pod *corev1.Pod) {
+	obj.node = pod.Spec.NodeName
 	for _, volume := range pod.Spec.Volumes {
 		claim := volume.PersistentVolumeClaim
 		if claim == nil || claim.ClaimName == "" {
@@ -164,10 +175,16 @@ func addPodRelationships(obj *Object, pod *corev1.Pod) {
 }
 
 func addVolumeRelationships(obj *Object, pv *corev1.PersistentVolume) {
+	if pv.Spec.CSI != nil {
+		obj.driver = pv.Spec.CSI.Driver
+		obj.handle = pv.Spec.CSI.VolumeHandle
+	}
 	obj.bindTo(claimKind, pv.Spec.ClaimRef, matchByUID)
 }
 
 func addAttachmentRelationships(obj *Object, attachment *storagev1.VolumeAttachment) {
+	obj.node = attachment.Spec.NodeName
+	obj.driver = attachment.Spec.Attacher
 	if name := attachment.Spec.Source.PersistentVolumeName; name != nil {
 		obj.bindTo(volumeKind, &corev1.ObjectReference{Name: *name}, matchByUniqueName)
 	}
