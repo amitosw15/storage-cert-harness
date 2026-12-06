@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ type testObservation struct {
 type testSink struct {
 	observations chan testObservation
 	onObserve    func(testObservation)
+	gaps         chan string
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -39,7 +41,11 @@ func (s *testSink) Observe(event watch.EventType, obj Object, baseline bool, _ t
 	}
 	return nil
 }
-func (*testSink) MarkGap(schema.GroupVersionKind, string)         {}
+func (s *testSink) MarkGap(_ schema.GroupVersionKind, reason string) {
+	if s.gaps != nil {
+		s.gaps <- reason
+	}
+}
 func (*testSink) Missing(corev1.ObjectReference, time.Time) error { return nil }
 func (*testSink) AcceptLookup(_ TrackedLookup, obj Object, _ bool, _ types.UID) (Object, bool, error) {
 	return obj, true, nil
@@ -107,5 +113,56 @@ func TestWatchAndLookupSendObservationsToSink(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing lookup observation")
+	}
+}
+
+func TestTrackerRecoversFailedBaselineWithoutTreatingLaterObjectsAsBaseline(t *testing.T) {
+	var lists atomic.Int32
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}}
+		if r.URL.Query().Get("watch") == "true" {
+			reader, writer := io.Pipe()
+			go func() { <-r.Context().Done(); _ = writer.Close() }()
+			response.Body = reader
+			return response, nil
+		}
+		if lists.Add(1) == 1 {
+			response.StatusCode = http.StatusServiceUnavailable
+			response.Body = io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"ServiceUnavailable","code":503}`))
+			return response, nil
+		}
+		response.Body = io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"2"},"items":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"after-failure","namespace":"work","uid":"new-uid","resourceVersion":"2"}}]}`))
+		return response, nil
+	})
+	client, err := dynamic.NewForConfig(&rest.Config{Host: "https://kubernetes.invalid", Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := corev1.SchemeGroupVersion.WithKind("ConfigMap")
+	tracker := &Tracker{client: client, collections: []Collection{{Kind: kind, Resource: "configmaps", Namespaced: true}}}
+	sink := &testSink{observations: make(chan testObservation, 2), gaps: make(chan string, 1)}
+	session, err := tracker.NewSession(t.Context(), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Start([]string{"work"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reason := <-sink.gaps:
+		if reason != "initial baseline unavailable" {
+			t.Fatalf("unexpected gap %q", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing baseline gap")
+	}
+	select {
+	case got := <-sink.observations:
+		if got != (testObservation{watch.Added, "after-failure", false}) {
+			t.Fatalf("recovery observation = %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing recovered observation")
 	}
 }
