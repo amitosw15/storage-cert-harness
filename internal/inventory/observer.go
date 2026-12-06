@@ -4,13 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
-	"sort"
 	"sync"
 	"time"
 
-	"github.com/openshift-storage-cert/storage-cert-harness/internal/kube"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -26,73 +22,21 @@ import (
 
 // Collection identifies a Kubernetes list/watch endpoint and the kind in its items.
 type Collection struct {
-	Kind     schema.GroupVersionKind
-	Resource string
+	Kind       schema.GroupVersionKind
+	Resource   string
+	Namespaced bool
 }
 
 // Observer shares a plan’s collection watches across its execution inventories.
 type Observer struct {
-	tracker      *attemptTracker
-	changed      chan struct{}
-	collections  []collection
-	first        *ExecutionInventory
-	ctx          context.Context
-	mu           sync.Mutex
-	ledgers      map[string]*Ledger
-	unavailable  map[string]string
-	baselineGaps map[schema.GroupVersionKind]string
-	cancel       context.CancelFunc
-	workers      sync.WaitGroup
-}
-
-// ExecutionInventory provides read-only snapshots for one execution on the observer.
-type ExecutionInventory struct {
-	observer *Observer
-	ledger   *Ledger
-}
-
-// Start waits for every initial baseline attempt before allowing workload creation.
-func Start(ctx context.Context, kubeconfig, executionID string, resources []Collection) (*Observer, error) {
-	if executionID == "" || len(resources) == 0 {
-		return nil, errors.New("inventory requires an execution ID and collections")
-	}
-	config, err := kube.Config(kubeconfig)
-	if err != nil {
-		return nil, err
-	}
-	// Allow the initial LIST and WATCH for each collection in one burst.
-	config.Burst = max(config.Burst, 2*len(resources))
-	client, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[Collection]bool{}
-	for _, r := range resources {
-		if r.Kind.Empty() || r.Resource == "" || seen[r] {
-			return nil, fmt.Errorf("invalid or duplicate inventory collection %v", r)
-		}
-		seen[r] = true
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	first := New(executionID)
-	o := &Observer{changed: make(chan struct{}), ctx: ctx, ledgers: map[string]*Ledger{executionID: first}, cancel: cancel, unavailable: map[string]string{}}
-	o.baselineGaps = make(map[schema.GroupVersionKind]string)
-	o.first = &ExecutionInventory{o, first}
-	var ready sync.WaitGroup
-	for _, r := range resources {
-		c := collection{client: client.Resource(r.Kind.GroupVersion().WithResource(r.Resource)), Collection: r}
-		o.collections = append(o.collections, c)
-		ready.Add(1)
-		o.workers.Go(func() {
-			o.follow(ctx, c, ready.Done)
-		})
-	}
-	ready.Wait()
-	if err := ctx.Err(); err != nil {
-		o.Close()
-		return nil, err
-	}
-	return o, nil
+	resolver    EventSink
+	changed     chan struct{}
+	collections []collection
+	ctx         context.Context
+	mu          sync.Mutex
+	unavailable map[string]string
+	cancel      context.CancelFunc
+	workers     sync.WaitGroup
 }
 
 func (o *Observer) Close() {
@@ -100,56 +44,11 @@ func (o *Observer) Close() {
 	o.workers.Wait()
 }
 
-// BeginExecution excludes already observed live UIDs and keeps earlier executions listening for late events.
-func (o *Observer) BeginExecution(id string) (*ExecutionInventory, error) {
-	if id == "" {
-		return nil, errors.New("inventory requires an execution ID")
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if err := o.ctx.Err(); err != nil {
-		return nil, err
-	}
-	if _, exists := o.ledgers[id]; exists {
-		return nil, fmt.Errorf("execution ID %q already registered", id)
-	}
-	l := New(id)
-	for _, record := range o.first.ledger.objects {
-		if !record.Deleted {
-			if err := l.Seed(record.Object, record.LastSeen); err != nil {
-				return nil, err
-			}
-		}
-	}
-	// Only gaps that still overlap this execution belong in its ledger.
-	maps.Copy(l.gaps, o.baselineGaps)
-	o.ledgers[id] = l
-	return &ExecutionInventory{o, l}, nil
-}
-
-// Snapshot returns the inventory for the execution passed to Start.
-func (o *Observer) Snapshot() Snapshot { return o.first.Snapshot() }
-
-func (e *ExecutionInventory) Snapshot() Snapshot {
-	o := e.observer
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return e.snapshotLocked()
-}
-func (e *ExecutionInventory) snapshotLocked() Snapshot {
-	o := e.observer
-	s := e.ledger.Snapshot()
-	for r, reason := range o.unavailable {
-		s.Gaps = append(s.Gaps, r+": "+reason)
-	}
-	sort.Strings(s.Gaps)
-	return s
-}
-
 type collection struct {
-	scopeName string
-	selector  string
-	client    dynamic.ResourceInterface
+	scopeName       string
+	selector        string
+	executionLabels []string
+	client          dynamic.ResourceInterface
 	Collection
 }
 
@@ -178,7 +77,7 @@ func (c collection) list(ctx context.Context) (map[types.UID]Object, string, err
 		return page, nil
 	})
 	err := pages.EachListItem(ctx, metav1.ListOptions{Limit: 250, LabelSelector: c.selector}, func(obj runtime.Object) error {
-		item, err := FromObject(c.Kind, obj)
+		item, err := observeObject(c.Kind, obj, c.executionLabels...)
 		if err != nil {
 			return err
 		}
@@ -192,6 +91,7 @@ func (c collection) list(ctx context.Context) (map[types.UID]Object, string, err
 }
 
 var errExpired = errors.New("watch resource version expired")
+var errWatchEvent = errors.New("watch event could not be processed")
 
 func (o *Observer) watch(ctx context.Context, c collection, version *string, accept func(watch.EventType, Object) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -232,12 +132,12 @@ func (o *Observer) watch(ctx context.Context, c collection, version *string, acc
 			}
 			return fmt.Errorf("watch error for %s: %s", c.Kind, apierrors.ReasonForError(err))
 		}
-		item, err := FromObject(c.Kind, event.Object)
+		item, err := observeObject(c.Kind, event.Object, c.executionLabels...)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errWatchEvent, err)
 		}
 		if err := accept(event.Type, item); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errWatchEvent, err)
 		}
 		*version = item.ResourceVersion
 	}
@@ -246,23 +146,8 @@ func (o *Observer) watch(ctx context.Context, c collection, version *string, acc
 
 // record receives observations while the collection worker holds the observer lock.
 func (o *Observer) record(event watch.EventType, item Object, seed bool) error {
-	at := time.Now()
-	// Each ledger may append different historical links to the same decoded event.
-	item.OwnerReferences = slices.Clip(item.OwnerReferences)
-	item.relationships = slices.Clip(item.relationships)
-	for _, l := range o.ledgers {
-		var err error
-		if seed {
-			err = l.Seed(item, at)
-		} else {
-			err = l.Observe(event, item, at)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if o.tracker != nil && !seed {
-		o.tracker.observe(item)
+	if err := o.resolver.Observe(event, item, seed, time.Now()); err != nil {
+		return err
 	}
 	if o.changed != nil {
 		close(o.changed)
@@ -272,10 +157,28 @@ func (o *Observer) record(event watch.EventType, item Object, seed bool) error {
 }
 
 func (o *Observer) markGap(kind schema.GroupVersionKind, reason string) {
-	o.baselineGaps[kind] = reason
-	for _, l := range o.ledgers {
-		l.MarkGap(kind, reason)
+	o.resolver.MarkGap(kind, reason)
+}
+
+// reconcile updates records from a collection list while holding the observer lock.
+func (o *Observer) reconcile(current, fresh map[types.UID]Object, baseline bool) error {
+	for _, item := range fresh {
+		event := watch.Added
+		if _, exists := current[item.UID]; exists {
+			event = watch.Modified
+		}
+		if err := o.record(event, item, baseline); err != nil {
+			return err
+		}
 	}
+	for uid, item := range current {
+		if _, exists := fresh[uid]; !exists {
+			if err := o.record(watch.Deleted, item, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (o *Observer) follow(ctx context.Context, c collection, ready func()) {
@@ -303,29 +206,9 @@ func (o *Observer) follow(ctx context.Context, c collection, ready func()) {
 			fresh, version, err = c.list(ctx)
 			o.mu.Lock()
 			if err == nil {
-				initial := current == nil
-				for _, item := range fresh {
-					if initial {
-						err = o.record(watch.Added, item, true)
-					} else {
-						event := watch.Added
-						if _, exists := current[item.UID]; exists {
-							event = watch.Modified
-						}
-						err = o.record(event, item, false)
-					}
-					if err != nil {
-						break
-					}
-				}
+				err = o.reconcile(current, fresh, first && current == nil)
 				if err == nil {
-					for uid, item := range current {
-						if _, exists := fresh[uid]; !exists {
-							_ = o.record(watch.Deleted, item, false)
-						}
-					}
 					current = fresh
-					delete(o.baselineGaps, c.Kind)
 					delete(o.unavailable, c.description())
 				}
 			}
@@ -351,6 +234,10 @@ func (o *Observer) follow(ctx context.Context, c collection, ready func()) {
 			}
 			if errors.Is(err, errExpired) {
 				o.markGap(c.Kind, errExpired.Error())
+				version = ""
+			}
+			if errors.Is(err, errWatchEvent) {
+				o.markGap(c.Kind, err.Error())
 				version = ""
 			}
 			if err != nil {
