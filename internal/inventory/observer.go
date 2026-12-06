@@ -29,8 +29,7 @@ type Collection struct {
 
 // Observer shares a plan’s collection watches across its execution inventories.
 type Observer struct {
-	tracker     *attemptTracker
-	resolver    observationSink
+	resolver    EventSink
 	changed     chan struct{}
 	collections []collection
 	ctx         context.Context
@@ -147,7 +146,7 @@ func (o *Observer) watch(ctx context.Context, c collection, version *string, acc
 
 // record receives observations while the collection worker holds the observer lock.
 func (o *Observer) record(event watch.EventType, item Object, seed bool) error {
-	if err := o.resolver.observe(event, item, seed, time.Now()); err != nil {
+	if err := o.resolver.Observe(event, item, seed, time.Now()); err != nil {
 		return err
 	}
 	if o.changed != nil {
@@ -158,7 +157,7 @@ func (o *Observer) record(event watch.EventType, item Object, seed bool) error {
 }
 
 func (o *Observer) markGap(kind schema.GroupVersionKind, reason string) {
-	o.resolver.markGap(kind, reason)
+	o.resolver.MarkGap(kind, reason)
 }
 
 // reconcile updates records from a collection list while holding the observer lock.

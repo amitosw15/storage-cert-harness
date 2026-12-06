@@ -20,9 +20,6 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
-var classKind = schema.FromAPIVersionAndKind("storage.k8s.io/v1", "StorageClass")
-var profileKind = schema.FromAPIVersionAndKind("cdi.kubevirt.io/v1beta1", "StorageProfile")
-
 // Tracker shares the API client across a plan's sequential attempts.
 type Tracker struct {
 	client      dynamic.Interface
@@ -46,13 +43,109 @@ type attemptTracker struct {
 	*Tracker
 	o               *Observer
 	serial          sync.Mutex
+	targetMu        sync.Mutex
 	collections     map[string]bool
 	executionLabels []string
-	targets         map[trackedLookup]types.UID
+	targets         map[TrackedLookup]types.UID
 	wake            chan struct{}
-	queue           workqueue.TypedInterface[trackedLookup]
-	errors          map[trackedLookup]string
+	queue           workqueue.TypedInterface[TrackedLookup]
+	errors          map[TrackedLookup]string
 }
+
+// Session tracks the collections and named lookups for one execution.
+type Session struct {
+	tracker *attemptTracker
+	startMu sync.Mutex
+	started bool
+}
+
+// NewSession creates a session before callbacks can request related objects.
+func (t *Tracker) NewSession(ctx context.Context, sink EventSink, labels ...string) (*Session, error) {
+	if sink == nil {
+		return nil, fmt.Errorf("tracker requires an event sink")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	o := &Observer{ctx: ctx, cancel: cancel, resolver: sink, unavailable: make(map[string]string)}
+	a := &attemptTracker{Tracker: t, o: o, executionLabels: slices.Clone(labels), wake: make(chan struct{}, 1), targets: map[TrackedLookup]types.UID{}, collections: map[string]bool{}, errors: map[TrackedLookup]string{}, queue: workqueue.NewTyped[TrackedLookup]()}
+	return &Session{tracker: a}, nil
+}
+
+// Start establishes baselines before returning and keeps watching until Close.
+func (s *Session) Start(namespaces []string, initial []TrackedLookup) error {
+	if len(namespaces) == 0 {
+		return fmt.Errorf("tracker requires workload namespaces")
+	}
+	for _, ns := range namespaces {
+		if ns == "" {
+			return fmt.Errorf("empty workload namespace")
+		}
+	}
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if s.started {
+		return fmt.Errorf("tracker session already started")
+	}
+	s.started = true
+	a := s.tracker
+	o := a.o
+	ctx := o.ctx
+	for _, key := range initial {
+		a.add(key)
+		a.read(ctx, key, true)
+	}
+	for _, ns := range namespaces {
+		for _, c := range a.Tracker.collections {
+			if c.Namespaced {
+				a.scope(ns, c, "")
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		o.Close()
+		return err
+	}
+	o.workers.Go(func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		defer a.queue.ShutDown()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.wake:
+				a.refresh(ctx)
+			case <-ticker.C:
+				a.refresh(ctx)
+			}
+		}
+	})
+	return nil
+}
+
+// Request adds a named object to the continuously refreshed lookups.
+func (s *Session) Request(target TrackedLookup) { s.tracker.add(target) }
+
+// Watch starts a namespaced collection watch with an optional label selector.
+func (s *Session) Watch(namespace string, kind schema.GroupVersionKind, selector string) error {
+	if namespace == "" {
+		return fmt.Errorf("empty watch namespace")
+	}
+	a := s.tracker
+	a.serial.Lock()
+	defer a.serial.Unlock()
+	c, ok := a.collection(kind)
+	if !ok || !c.Namespaced {
+		return fmt.Errorf("no namespaced collection declared for %s", kind)
+	}
+	a.scope(namespace, c, selector)
+	return a.o.ctx.Err()
+}
+
+// Refresh checks the currently requested named objects synchronously.
+func (s *Session) Refresh(ctx context.Context) { s.tracker.refresh(ctx) }
+
+// Close stops the session and waits for its workers.
+func (s *Session) Close() { s.tracker.o.Close() }
 
 func (t *Tracker) collection(kind schema.GroupVersionKind) (Collection, bool) {
 	for _, c := range t.collections {
@@ -81,10 +174,12 @@ func (a *attemptTracker) scope(ns string, c Collection, selector string) {
 	a.o.workers.Go(func() { a.o.follow(a.o.ctx, collection, func() { close(ready) }) })
 	<-ready
 }
-func (a *attemptTracker) add(k trackedLookup) {
-	if k.name == "" {
+func (a *attemptTracker) add(k TrackedLookup) {
+	if k.Name == "" {
 		return
 	}
+	a.targetMu.Lock()
+	defer a.targetMu.Unlock()
 	if _, exists := a.targets[k]; !exists {
 		a.targets[k] = ""
 		a.queue.Add(k)
@@ -95,37 +190,39 @@ func (a *attemptTracker) add(k trackedLookup) {
 	}
 }
 
-func (a *attemptTracker) read(ctx context.Context, k trackedLookup, baseline bool) {
+func (a *attemptTracker) read(ctx context.Context, k TrackedLookup, baseline bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	resource, err := a.resource(k.kind)
+	resource, err := a.resource(k.Kind)
 	if err != nil {
 		a.errors[k] = err.Error()
 		return
 	}
-	raw, err := resource.Get(ctx, k.name, metav1.GetOptions{})
+	raw, err := resource.Get(ctx, k.Name, metav1.GetOptions{})
 	var obj Object
 	missing := apierrors.IsNotFound(err)
 	if status, ok := err.(apierrors.APIStatus); missing && ok {
 		details := status.Status().Details
-		missing = details != nil && details.Name == k.name
+		missing = details != nil && details.Name == k.Name
 	}
 	if err == nil {
-		obj, err = observeObject(k.kind, raw, a.executionLabels...)
+		obj, err = observeObject(k.Kind, raw, a.executionLabels...)
 	}
 	if err != nil && !missing {
-		a.errors[k] = fmt.Sprintf("%s %s: %v", k.kind.Kind, k.name, err)
+		a.errors[k] = fmt.Sprintf("%s %s: %v", k.Kind.Kind, k.Name, err)
 		return
 	}
 	delete(a.errors, k)
 	o := a.o
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	a.targetMu.Lock()
 	old := a.targets[k]
+	a.targetMu.Unlock()
 	if missing || (old != "" && old != obj.UID) {
-		ref := corev1.ObjectReference{Name: k.name, UID: old}
-		ref.SetGroupVersionKind(k.kind)
-		if err := o.resolver.missing(ref, time.Now()); err != nil {
+		ref := corev1.ObjectReference{Name: k.Name, UID: old}
+		ref.SetGroupVersionKind(k.Kind)
+		if err := o.resolver.Missing(ref, time.Now()); err != nil {
 			a.errors[k] = err.Error()
 			return
 		}
@@ -137,7 +234,7 @@ func (a *attemptTracker) read(ctx context.Context, k trackedLookup, baseline boo
 	if missing {
 		return
 	}
-	obj, accepted, err := o.resolver.acceptLookup(k, obj, baseline, old)
+	obj, accepted, err := o.resolver.AcceptLookup(k, obj, baseline, old)
 	if err != nil {
 		a.errors[k] = err.Error()
 		return
@@ -149,22 +246,24 @@ func (a *attemptTracker) read(ctx context.Context, k trackedLookup, baseline boo
 		a.errors[k] = err.Error()
 		return
 	}
+	a.targetMu.Lock()
 	a.targets[k] = obj.UID
+	a.targetMu.Unlock()
 }
 func (a *attemptTracker) refresh(ctx context.Context) {
 	a.serial.Lock()
 	defer a.serial.Unlock()
-	a.o.mu.Lock()
+	a.targetMu.Lock()
 	for k := range a.targets {
 		a.queue.Add(k)
 	}
-	a.o.mu.Unlock()
+	a.targetMu.Unlock()
 	for a.queue.Len() > 0 && ctx.Err() == nil {
 		key, _ := a.queue.Get()
 		a.read(ctx, key, false)
 		a.queue.Done(key)
 	}
 	a.o.mu.Lock()
-	a.o.resolver.setLookupGaps(slices.Collect(maps.Values(a.errors)))
+	a.o.resolver.SetLookupGaps(slices.Collect(maps.Values(a.errors)))
 	a.o.mu.Unlock()
 }

@@ -22,23 +22,29 @@ type testObservation struct {
 	baseline bool
 }
 
-type testSink struct{ observations chan testObservation }
+type testSink struct {
+	observations chan testObservation
+	onObserve    func(testObservation)
+}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func (s *testSink) observe(event watch.EventType, obj Object, baseline bool, _ time.Time) error {
-	s.observations <- testObservation{event: event, name: obj.Name, baseline: baseline}
+func (s *testSink) Observe(event watch.EventType, obj Object, baseline bool, _ time.Time) error {
+	observation := testObservation{event: event, name: obj.Name, baseline: baseline}
+	s.observations <- observation
+	if s.onObserve != nil {
+		s.onObserve(observation)
+	}
 	return nil
 }
-func (*testSink) markGap(schema.GroupVersionKind, string)         {}
-func (*testSink) missing(corev1.ObjectReference, time.Time) error { return nil }
-func (*testSink) acceptLookup(_ trackedLookup, obj Object, _ bool, _ types.UID) (Object, bool, error) {
+func (*testSink) MarkGap(schema.GroupVersionKind, string)         {}
+func (*testSink) Missing(corev1.ObjectReference, time.Time) error { return nil }
+func (*testSink) AcceptLookup(_ TrackedLookup, obj Object, _ bool, _ types.UID) (Object, bool, error) {
 	return obj, true, nil
 }
-func (*testSink) setLookupGaps([]string)                           {}
-func (*testSink) requestExecution(schema.GroupVersionKind, string) {}
+func (*testSink) SetLookupGaps([]string) {}
 
 func TestWatchAndLookupSendObservationsToSink(t *testing.T) {
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -68,10 +74,22 @@ func TestWatchAndLookupSendObservationsToSink(t *testing.T) {
 	c := Collection{Kind: kind, Resource: "configmaps", Namespaced: true}
 	sink := &testSink{observations: make(chan testObservation, 5)}
 	ctx, cancel := context.WithCancel(t.Context())
-	o := &Observer{ctx: ctx, cancel: cancel, resolver: sink, unavailable: make(map[string]string)}
-	a := &attemptTracker{Tracker: &Tracker{client: client, collections: []Collection{c}}, o: o, collections: make(map[string]bool), targets: make(map[trackedLookup]types.UID), errors: make(map[trackedLookup]string)}
-	defer o.Close()
-	a.scope("work", c, "")
+	defer cancel()
+	tracker := &Tracker{client: client, collections: []Collection{c}}
+	session, err := tracker.NewSession(ctx, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	target := TrackedLookup{Kind: kind, Name: "named", Token: 1}
+	sink.onObserve = func(observation testObservation) {
+		if observation.name == "new" {
+			session.Request(target)
+		}
+	}
+	if err := session.Start([]string{"work"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, expected := range []testObservation{{watch.Added, "old", true}, {watch.Added, "new", false}} {
 		select {
 		case got := <-sink.observations:
@@ -82,9 +100,6 @@ func TestWatchAndLookupSendObservationsToSink(t *testing.T) {
 			t.Fatalf("missing observation %+v", expected)
 		}
 	}
-	target := trackedLookup{kind: kind, name: "named", token: 1}
-	a.targets[target] = ""
-	a.read(ctx, target, false)
 	select {
 	case got := <-sink.observations:
 		if got != (testObservation{watch.Modified, "named", false}) {
