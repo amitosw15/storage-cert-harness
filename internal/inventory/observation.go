@@ -24,11 +24,13 @@ type Relationship struct {
 
 type Observation struct {
 	metav1.PartialObjectMetadata
-	data                 runtime.Object
-	boundVolume          string
-	node, driver, handle string
-	ExecutionID          string
-	Relationships        []Relationship
+	data          runtime.Object
+	boundVolume   string
+	node          string //nolint:unused // Read by the resolver in the next layer.
+	driver        string //nolint:unused // Read by the resolver in the next layer.
+	handle        string //nolint:unused // Read by the resolver in the next layer.
+	ExecutionID   string
+	Relationships []Relationship
 }
 
 func (o *Observation) addRelationship(link Relationship) {
