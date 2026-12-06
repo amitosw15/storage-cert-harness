@@ -6,46 +6,28 @@
 
 ## Context
 
-A storage test can create a PVC whose PV and VolumeAttachment outlive it. By
-the time the test finishes, a cluster query can find a surviving attachment
-but miss the deleted claim that connects it to the execution. Separate
-resource watches can also deliver a child before its parent.
+Workloads create resources whose underlying objects may outlive their parents.
+An end-of-test query can miss a deleted parent that connects a survivor to the
+execution. Watch events for related resources can also arrive in any order.
 
 ## Decision
 
-Keep one in-memory ledger per execution on one cluster, keyed by Kubernetes
-UID. The caller seeds it with the pre-execution list and supplies watch events
-and observation gaps. Seeded UIDs stay excluded. A deletion marks the UID as
-deleted and preserves its evidence so later observations can complete a chain.
-A read-only snapshot reports attributed history, survivors and gaps.
+Keep one in-memory ledger per execution and cluster, keyed by Kubernetes UID.
+The caller supplies observations, pre-execution baseline objects, and coverage
+gaps. A deletion marks the UID as deleted while retaining its record and
+relationships. Baseline UIDs remain distinguishable from objects observed
+during the execution.
 
-Use the execution ID label on cluster-scoped roots, including the test
-namespace. Attribute dependents through namespace membership, valid Kubernetes
-owner references or storage bindings. A PV's claim reference and a snapshot
-content's snapshot reference require a matching UID. Preserve those links
-across rebinding. A Pod's use of a PVC records consumption separately from
-evidence that the run created it.
-
-A VolumeAttachment identifies its PV by name. A name-only link requires one
-matching UID in the observed collection. If a later PV observation makes that
-match ambiguous, report the ambiguity and exclude an attachment whose only
-evidence was that name. Report permanent watch gaps so readers can assess
-inventory completeness.
+The ledger stores records and exposes detached copies for lookup by UID or
+resource name and for listing. It has no Kubernetes client and does not decide
+which records belong to an execution. A separate resolver interprets the
+observations, builds relationships, and attributes the resulting inventory.
+The caller serializes ledger operations.
 
 ## Decision notes
 
-### Options considered
-
-- An end-of-test list is simple but loses evidence from deleted parents.
-- An execution-scoped ledger preserves that evidence and can run inside the
-  harness using its kubeconfig.
-- A dedicated controller could use the same attribution rules and would add
-  deployment and lifecycle management to the initial implementation.
-
-### Consequences
-
-The caller owns cluster access and serializes ledger operations. A future
-controller can supply observations through the same interface. Memory use
-grows with the UIDs and relationships observed during the execution, and a
-process restart loses that history. Cleanup needs a separate decision about
-whether a survivor, such as a rebound PV, is safe to delete.
+An end-of-test list is simpler but can lose links through deleted parents.
+The in-memory ledger preserves observed evidence and accepts data from a
+kubeconfig-backed tracker or a future controller. Its memory use grows with
+observed UIDs, and a process restart loses the records. Watch and lookup gaps
+remain visible so callers can assess incomplete coverage.
