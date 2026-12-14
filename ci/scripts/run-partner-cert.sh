@@ -108,7 +108,7 @@ fi
 echo "==> harness run profile=${profile} scenario=${scenario}"
 arch="$(partner_podman_arch)"
 podman_args=(
-	run --rm --userns=keep-id --user "$(id -u):$(id -g)" --network=host
+	run --rm --pids-limit=8192 --userns=keep-id --user "$(id -u):$(id -g)" --network=host
 	--platform "linux/${arch}"
 	-v "${repo_root}/catalog.json:/inputs/catalog.json:ro,Z"
 	-v "${thresholds_file}:/inputs/thresholds.json:ro,Z"

@@ -361,7 +361,7 @@ partner_run_harness_container() {
 	local repo_root="${REPO_ROOT:?source ci-utils.sh before partner-harness-common.sh}"
 	local thresholds="${repo_root}/${PARTNER_THRESHOLDS_FILE}"
 	local -a podman_args=(
-		run --rm --userns=keep-id --user "$(id -u):$(id -g)" --network=host
+		run --rm --pids-limit=8192 --userns=keep-id --user "$(id -u):$(id -g)" --network=host
 		--platform "linux/${arch}"
 		-v "${repo_root}/catalog.json:/inputs/catalog.json:ro,Z"
 		-v "${thresholds}:/inputs/thresholds.json:ro,Z"

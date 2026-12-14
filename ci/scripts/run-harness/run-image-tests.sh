@@ -178,7 +178,7 @@ harness_run_args=(
 	--no-attestations
 	--verbose
 )
-harness_smoke_run_podman --rm --userns=keep-id --user "$(id -u):$(id -g)" --network=host \
+harness_smoke_run_podman --rm --pids-limit=8192 --userns=keep-id --user "$(id -u):$(id -g)" --network=host \
 	--platform "linux/${arch}" \
 	-v "${repo_root}/work:/work:Z" \
 	-v "${repo_root}/plans:/plans:ro,Z" \

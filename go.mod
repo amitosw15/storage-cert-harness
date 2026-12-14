@@ -1,6 +1,6 @@
 module github.com/openshift-storage-cert/storage-cert-harness
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/Masterminds/sprig/v3 v3.3.0
