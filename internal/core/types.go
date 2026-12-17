@@ -128,6 +128,16 @@ type Incident struct {
 	Evidence            string  `json:"evidence,omitempty"`
 }
 
+type Resource struct {
+	Source     string `json:"source,omitempty"`
+	APIVersion string `json:"api_version,omitempty"`
+	Kind       string `json:"kind"`
+	Namespace  string `json:"namespace,omitempty"`
+	Name       string `json:"name"`
+	UID        string `json:"uid"`
+	LastSeen   string `json:"last_seen,omitempty"`
+}
+
 // KB status values (catalog sla_status/checks_status, and per-check status).
 const (
 	StatusDefined       = "defined"
